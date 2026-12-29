@@ -313,4 +313,84 @@ void main() {
       }
     }
   });
+
+  /// Makes the losing move and stops before the panel appears.
+  Future<void> justLost(WidgetTester t) async {
+    final p = game(t).play;
+    while (!p.jam.lost) {
+      expect(p.jam.won, isFalse);
+      await tapCart(t, p.jam.choices().last);
+      if (!p.jam.lost) await settle(t, 3);
+    }
+    await settle(t, 2);
+    expect(find.bySemanticsLabel('Stuck in traffic'), findsNothing);
+  }
+
+  testWidgets('undo right after the losing move prevents the stuck panel', (t) async {
+    await open(t, solved: 15, page: const GameScreen(start: 15));
+    await justLost(t);
+    await t.tap(find.text('Undo'));
+    await settle(t, 40);
+    expect(find.bySemanticsLabel('Stuck in traffic'), findsNothing);
+    expect(game(t).play.jam.lost, isFalse);
+    expect(Store.it.coins, 480);
+    // Losing again still says so.
+    await loseIt(t);
+    expect(find.bySemanticsLabel('Stuck in traffic'), findsOneWidget);
+  });
+
+  testWidgets('extra spot right after the losing move prevents the stuck panel', (t) async {
+    await open(t, solved: 15, page: const GameScreen(start: 15));
+    await justLost(t);
+    final p = game(t).play;
+    await t.tapAt(p.geo!.spot(standSize));
+    await settle(t, 40);
+    expect(find.bySemanticsLabel('Stuck in traffic'), findsNothing);
+    expect(p.paused, isFalse);
+    expect(Store.it.coins, 420);
+  });
+
+  testWidgets('undo and replay does not build a combo', (t) async {
+    await open(t, solved: 15, page: const GameScreen(start: 15));
+    final p = game(t).play;
+    while (p.bestCombo == 0) {
+      await tapCart(t, p.jam.hint()!);
+      await settle(t, 20);
+    }
+    final best = p.bestCombo, earned = p.earned;
+    for (var k = 0; k < 4; k++) {
+      p.undo();
+      expect(p.bestCombo, 0);
+      expect(p.earned, 0);
+      await settle(t, 1);
+      await tapCart(t, p.jam.hint()!);
+      await settle(t, 20);
+    }
+    expect(p.bestCombo, best);
+    expect(p.earned, earned);
+  });
+
+  testWidgets('resizing while rickshaws leave, on a win and on a loss', (t) async {
+    await open(t, page: const GameScreen());
+    final p = game(t).play;
+    var tall = true;
+    Future<void> resize() async {
+      tall = !tall;
+      t.view.physicalSize = Size(390, tall ? 844 : 700);
+      await t.pump(const Duration(milliseconds: 50));
+      expect(t.takeException(), isNull);
+    }
+
+    while (!p.jam.won) {
+      await tapCart(t, p.jam.hint()!);
+      await resize();
+    }
+    await finale(t);
+
+    await open(t, solved: 15, page: GameScreen(key: UniqueKey(), start: 15));
+    await justLost(t);
+    await resize();
+    await settle(t, 40);
+    expect(find.bySemanticsLabel('Stuck in traffic'), findsOneWidget);
+  });
 }

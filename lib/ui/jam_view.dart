@@ -120,6 +120,15 @@ class JamPlay extends ChangeNotifier {
   final _boardAt = <int, double>{};
   final _seatOf = <int, (int, int)>{};
   final _events = <(double, VoidCallback)>[];
+
+  /// The win or loss about to be announced. Help bought in time calls it off.
+  (double, VoidCallback)? _ending;
+
+  /// When each full rickshaw left and the combo it made, oldest first.
+  final _fulls = <int, (double, int)>{};
+
+  /// [onLook] is held back while the screen is being built.
+  bool _building = false, _lookDue = false;
   final _shake = <int, (double, double)>{};
   final _bits = <_Bit>[];
   final _shouts = <_Shout>[];
@@ -132,15 +141,27 @@ class JamPlay extends ChangeNotifier {
       _cartPay.values.fold(0, (a, b) => a + b) + _vipPay.values.fold(0, (a, b) => a + b);
   bool get canUndo => _past.isNotEmpty && !jam.won;
   bool get extraSpot => jam.spots.length > standSize;
-  bool get quiet => _events.isEmpty;
+  bool get quiet => _events.isEmpty && _ending == null;
 
   /// Seconds left in which the next full rickshaw still builds the combo.
-  double get comboLeft => combo < 1 ? 0 : max(0, _comboWindow - (now - _lastFull));
+  double get comboLeft => combo < 1 ? 0 : (_comboWindow - (now - _lastFull)).clamp(0, _comboWindow);
+
+  void _look() {
+    if (_building) {
+      _lookDue = true;
+    } else {
+      onLook?.call();
+    }
+  }
 
   void tick(double dt) {
+    if (_lookDue) {
+      _lookDue = false;
+      onLook?.call();
+    }
     if (paused) return;
     now += dt;
-    if (level.rushHour && jam.taps > 0 && !jam.won && timeLeft > 0) {
+    if (level.rushHour && jam.taps > 0 && !jam.won && !jam.lost && timeLeft > 0) {
       final was = timeLeft.ceil();
       timeLeft -= dt;
       if (timeLeft.ceil() != was) {
@@ -154,6 +175,11 @@ class JamPlay extends ChangeNotifier {
       }
     }
     _run(now);
+    final ending = _ending;
+    if (ending != null && now >= ending.$1) {
+      _ending = null;
+      ending.$2();
+    }
     _bits.removeWhere((b) => now - b.born > b.life);
     _shouts.removeWhere((s) => now - s.born > 1.3);
     notifyListeners();
@@ -230,16 +256,16 @@ class JamPlay extends ChangeNotifier {
     }
     if (res.kind == Tap.drove || res.kind == Tap.busLeft) {
       if (jam.won) {
-        _events.add((_boardClock + 1.2, _win));
+        _ending = (_boardClock + 1.2, _win);
       } else if (jam.lost) {
         final end = _rides.values.fold(_boardClock, (a, r) => max(a, r.arrive));
-        _events.add((
+        _ending = (
           end + 0.7,
           () {
             paused = true;
             onLost?.call();
           },
-        ));
+        );
       }
     }
     onLook?.call();
@@ -324,7 +350,7 @@ class JamPlay extends ChangeNotifier {
         r.leave = leave;
         r.out = _wayOut(b.cart);
         _spotFree[jamSpotOf(b.cart, res, i)] = leave + 0.3;
-        _events.add((leave, () => _departed(b.cart)));
+        _events.add((leave, () => _departed(b.cart, leave)));
       }
     }
     _spotOf[i] = res.spot;
@@ -364,15 +390,16 @@ class JamPlay extends ChangeNotifier {
     _rides[i] = _Ride(way, now, dur, now + dur, g.cell);
   }
 
-  void _departed(int cart) {
-    combo = now - _lastFull <= _comboWindow ? combo + 1 : 1;
-    _lastFull = now;
+  void _departed(int cart, double at) {
+    combo = at - _lastFull <= _comboWindow ? combo + 1 : 1;
+    _lastFull = at;
     bestCombo = max(bestCombo, combo);
+    _fulls[cart] = (at, combo);
     final int pay = 2 * min<int>(combo, 5);
     _cartPay[cart] = pay;
-    final at = _cartPose(cart).$1;
+    final from = _cartPose(cart).$1;
     _shouts.add(
-      _Shout(combo > 1 ? '${Words.cheer(combo)} ×${num_(combo)}' : '', at, now, combo > 1, pay),
+      _Shout(combo > 1 ? '${Words.cheer(combo)} ×${num_(combo)}' : '', from, now, combo > 1, pay),
     );
     Sfx.play('full${min(combo - 1, 7)}');
     if (combo > 1) Sfx.light();
@@ -380,7 +407,7 @@ class JamPlay extends ChangeNotifier {
       final a = _rand.nextDouble() * 2 * pi, v = 60 + _rand.nextDouble() * 150;
       _bits.add(
         _Bit(
-          at,
+          from,
           Offset(cos(a) * v, sin(a) * v - 60),
           now,
           0.7,
@@ -390,13 +417,14 @@ class JamPlay extends ChangeNotifier {
         ),
       );
     }
-    onLook?.call();
+    _look();
   }
 
   void undo() {
     if (_past.isEmpty) return;
     helped = true;
     paused = false;
+    _ending = null;
     _run(double.infinity);
     jam = _past.removeLast();
     _settle();
@@ -440,6 +468,12 @@ class JamPlay extends ChangeNotifier {
     _seated.removeWhere((c, _) => !jam.parked.contains(c) || jam.sat[c] == 0);
     _cartPay.removeWhere((c, _) => !jam.gone[c] || jam.parked.contains(c));
     _vipPay.removeWhere((w, _) => w >= jam.served);
+    // A departure that was taken back no longer counts for the combo.
+    _fulls.removeWhere((c, _) => !_cartPay.containsKey(c));
+    final last = _fulls.values.lastOrNull;
+    _lastFull = last?.$1 ?? -99;
+    combo = last?.$2 ?? 0;
+    bestCombo = _fulls.values.fold(0, (a, f) => max(a, f.$2));
     _firstShown = jam.served;
   }
 
@@ -451,14 +485,17 @@ class JamPlay extends ChangeNotifier {
     final first = geo == null;
     geo = g;
     if (!first) {
+      _building = true;
       _run(double.infinity);
       if (!jam.won) _settle();
+      _building = false;
     }
   }
 
   void addSpot() {
     helped = true;
     paused = false;
+    _ending = null;
     jam.spots.add(-1);
     for (final p in _past) {
       p.spots.add(-1);
